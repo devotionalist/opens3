@@ -1576,19 +1576,27 @@
       try {
         const j = await api("/admin/api/ops/k8s-nodes");
         const nodes = j.nodes || [];
-        sel.innerHTML = nodes.length
-          ? nodes
-              .map(
-                (n) =>
-                  `<option value="${esc(n.name)}" ${n.ready && !n.unschedulable ? "" : "disabled"}>
+        if (!nodes.length) {
+          // hint 常见于未挂 SA / 非 K8s 进程；UI 侧给可行动的中文说明
+          const hint = j.hint
+            ? "（Filer 未检测到 Kubernetes，请确认 in-cluster 部署与 RBAC）"
+            : "（当前没有 Ready 的 Node）";
+          sel.innerHTML = `<option value="">找不到可用的 K8s 机器 ${hint}</option>`;
+          toast("找不到可用的 K8s 机器 / 集群节点", true);
+        } else {
+          sel.innerHTML = nodes
+            .map(
+              (n) =>
+                `<option value="${esc(n.name)}" ${n.ready && !n.unschedulable ? "" : "disabled"}>
                     ${esc(n.name)} · Ready=${n.ready} · 已有数据节点 ${n.data_nodes || 0}
                   </option>`
-              )
-              .join("")
-          : `<option value="">无可用 K8s Node</option>`;
+            )
+            .join("");
+        }
         updateAddNodePreview();
       } catch (e) {
-        sel.innerHTML = `<option value="">加载失败</option>`;
+        sel.innerHTML = `<option value="">加载 K8s 节点失败</option>`;
+        toast(String(e.message || e), true);
       }
     }
 
@@ -1623,14 +1631,24 @@
             ? `已添加 ${j.pod} → ${j.scheduled_on}`
             : `已添加 ${j.pod || ""}（调度到 ${j.scheduled_on || "?"}）`
         );
-        await loadStatus();
+        try {
+          await loadStatus();
+        } catch (_) {
+          /* 扩容已成功；刷新失败不掩盖成功提示 */
+        }
       } catch (e) {
-        toast(String(e.message || e), true);
+        const msg = String(e.message || e);
+        toast(
+          /Failed to fetch|NetworkError|Load failed/i.test(msg)
+            ? "连接 Filer 失败：请用 http://127.0.0.1:30333/admin/ui（NodePort），或检查 port-forward"
+            : msg,
+          true
+        );
       }
     }
 
-    function lastVolumePod() {
-      const vols = ((state.topo || {}).nodes || [])
+    function volumePodsSorted() {
+      return ((state.topo || {}).nodes || [])
         .filter((n) => n.kind === "volume")
         .map((n) => (n.meta && n.meta.pod) || n.id.replace(/^volume-/, ""))
         .filter(Boolean)
@@ -1639,13 +1657,30 @@
           const ib = Number((b.match(/-(\d+)$/) || [])[1] || -1);
           return ia - ib;
         });
+    }
+
+    function lastVolumePod() {
+      const vols = volumePodsSorted();
       return vols.length ? vols[vols.length - 1] : "";
     }
 
-    async function deleteDataNode(pod) {
+    function podsAfterInclusive(pod) {
+      const vols = volumePodsSorted();
+      const i = vols.indexOf(pod);
+      if (i < 0) return [];
+      return vols.slice(i).reverse(); // 从末尾删到目标（含）
+    }
+
+    async function deleteDataNode(pod, { skipConfirm } = {}) {
       const last = lastVolumePod();
       if (last && pod !== last) {
-        toast(`StatefulSet 只能删末尾节点：请删除 ${last}`, true);
+        const chain = podsAfterInclusive(pod);
+        toast(
+          `${pod} 不是末尾节点。StatefulSet 只能从尾部缩容：请先删 ${chain
+            .filter((p) => p !== pod)
+            .join(" → ")}，或用「缩容到此」`,
+          true
+        );
         return;
       }
       const node = ((state.topo || {}).nodes || []).find(
@@ -1655,7 +1690,10 @@
         toast(`${pod} 仍在线，请先下线后再删除`, true);
         return;
       }
-      if (!confirm(`删除数据节点 ${pod}？\n须先下线；仅支持删除末尾 ordinal；会缩容 StatefulSet 并从 Clerk 注销。`))
+      if (
+        !skipConfirm &&
+        !confirm(`删除数据节点 ${pod}？\n须先下线；仅支持删除末尾 ordinal；会缩容 StatefulSet 并从 Clerk 注销。`)
+      )
         return;
       try {
         const j = await api("/admin/api/ops/delete-data-node", {
@@ -1664,6 +1702,32 @@
           body: JSON.stringify({ pod }),
         });
         toast(`已删除 ${j.removed_pod || pod}`);
+        await loadStatus();
+      } catch (e) {
+        toast(String(e.message || e), true);
+        throw e;
+      }
+    }
+
+    // 从 STS 末尾一路下线并删除，直到（含）目标 pod
+    async function scaleDownToPod(pod) {
+      const chain = podsAfterInclusive(pod);
+      if (!chain.length) {
+        toast(`找不到节点 ${pod}`, true);
+        return;
+      }
+      if (
+        !confirm(
+          `将从末尾缩容到 ${pod}（含）？\n顺序：${chain.join(" → ")}\n每个节点会先下线再删除。`
+        )
+      )
+        return;
+      try {
+        for (const p of chain) {
+          await setNodeOnline(p, false);
+          await deleteDataNode(p, { skipConfirm: true });
+        }
+        toast(`已删除 ${chain.join("、")}（含 ${pod}）`);
         await loadStatus();
       } catch (e) {
         toast(String(e.message || e), true);
@@ -1797,10 +1861,18 @@
         <p>${esc(pod)} @ ${esc(kn)} · <strong>${online ? "在线" : "离线"}</strong></p>
         <p class="ops-help" style="margin:0.35rem 0">${replicaHint}</p>
         <p class="ops-help" style="margin:0.2rem 0">本节点的副本（可多个）：${myReplicaList}</p>
-        <div class="ops-row" style="margin:0.6rem 0">
+        <div class="ops-row" style="margin:0.6rem 0;flex-wrap:wrap">
           <button type="button" class="btn ${online ? "" : "primary"}" data-act="node-online" data-online="${online ? "0" : "1"}">${online ? "下线节点" : "上线节点"}</button>
-          <button type="button" class="btn" data-act="node-delete" ${pod === lastVolumePod() && !online ? "" : "disabled"} title="${pod !== lastVolumePod() ? "只能删除末尾节点" : online ? "请先下线再删除" : ""}">删除节点</button>
+          <button type="button" class="btn" data-act="node-delete" ${pod === lastVolumePod() && !online ? "" : "disabled"} title="${pod !== lastVolumePod() ? "只能删末尾 " + lastVolumePod() + "；中间节点请用「缩容到此」" : online ? "请先下线再删除" : ""}">删除节点</button>
+          <button type="button" class="btn" data-act="node-scale-down-to" title="从末尾依次下线并删除，直到本节点（含）">缩容到此</button>
         </div>
+        ${
+          pod !== lastVolumePod()
+            ? `<p class="ops-help" style="margin:0.2rem 0;color:var(--warn)">中间节点不能直接删。要去掉 ${esc(pod)}，需先处理末尾 ${esc(
+                podsAfterInclusive(pod).filter((p) => p !== pod).join(" → ")
+              )}，或点「缩容到此」。</p>`
+            : ""
+        }
         <div class="ops-row" style="margin:0.6rem 0;flex-wrap:wrap">
           <label>添加副本</label>
           <select id="nodeAddReplica" style="min-width:10rem" ${canAddReplica ? "" : "disabled"}>${addOpts}</select>
@@ -1855,6 +1927,9 @@
               closeNodeModal();
             } else if (act === "node-delete") {
               await deleteDataNode(pod);
+              closeNodeModal();
+            } else if (act === "node-scale-down-to") {
+              await scaleDownToPod(pod);
               closeNodeModal();
             } else if (act === "replica-add") {
               const target = (document.getElementById("nodeAddReplica") || {}).value || "";

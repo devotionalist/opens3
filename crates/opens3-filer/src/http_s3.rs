@@ -26,6 +26,8 @@ pub fn http_router() -> Router<AppState> {
         .route("/admin", get(admin_ui))
         .route("/admin/", get(admin_ui))
         .route("/admin/ui", get(admin_ui))
+        // 尾斜杠否则会落入 S3 catch-all，返回 401 AccessDenied
+        .route("/admin/ui/", get(admin_ui))
         .route("/admin/api/status", get(admin_status))
         .route("/admin/api/topology", get(crate::admin_cluster::admin_topology))
         .route(

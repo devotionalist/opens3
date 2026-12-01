@@ -1266,12 +1266,13 @@ pub(crate) async fn admin_topology(State(st): State<AppState>) -> impl IntoRespo
                 }
                 // Only draw replica edges for intentional multi-copy XYZ (not accidental
                 // dual locations on 000 shards — those look like "nodes are linked").
+                // 超额 location（over-replicated）不全部连线，只画策略要求的 want-1 条。
                 if locs.len() < 2 || want <= 1 {
                     continue;
                 }
-                // First listed location is primary/source for replication direction.
                 let primary = locs[0].clone();
-                for replica in locs.into_iter().skip(1) {
+                let secondary_n = (want as usize).saturating_sub(1);
+                for replica in locs.into_iter().skip(1).take(secondary_n) {
                     let Some(pn) = primary.strip_prefix("volume-") else {
                         continue;
                     };
@@ -2011,6 +2012,7 @@ pub(crate) async fn admin_ops_k8s_nodes() -> Response {
             "ok": true,
             "nodes": [],
             "hint": "not running in Kubernetes or missing service account",
+            "error": "找不到 Kubernetes 集群：Filer 未运行在集群内或缺少 ServiceAccount",
         }))
         .into_response();
     };
@@ -2259,7 +2261,11 @@ pub(crate) async fn admin_ops_add_data_node(Json(req): Json<AddDataNodeReq>) -> 
     let Some((base, token, client)) = k8s_api_base() else {
         return (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"ok": false, "error": "not in Kubernetes"})),
+            Json(serde_json::json!({
+                "ok": false,
+                // 给 Admin UI toast 用的中文说明
+                "error": "找不到 Kubernetes 集群：Filer 未运行在集群内或缺少 ServiceAccount",
+            })),
         )
             .into_response();
     };
@@ -2321,11 +2327,11 @@ pub(crate) async fn admin_ops_add_data_node(Json(req): Json<AddDataNodeReq>) -> 
 
     let scale_res = k8s_scale_sts(&client, &base, &token, &ns, &sts, next).await;
 
-    // Wait up to ~45s for pod to schedule.
+    // 短轮询调度结果即可；长时间阻塞会让 Admin UI（尤其 port-forward）误报失败。
     let mut scheduled_on = None;
     if scale_res.is_ok() {
-        for _ in 0..30 {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+        for _ in 0..8 {
+            tokio::time::sleep(Duration::from_millis(400)).await;
             if let Some(n) = k8s_pod_node(&client, &base, &token, &ns, &new_pod).await {
                 scheduled_on = Some(n);
                 break;
@@ -2378,7 +2384,10 @@ pub(crate) async fn admin_ops_delete_data_node(
     let Some((base, token, client)) = k8s_api_base() else {
         return (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"ok": false, "error": "not in Kubernetes"})),
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "找不到 Kubernetes 集群：Filer 未运行在集群内或缺少 ServiceAccount",
+            })),
         )
             .into_response();
     };

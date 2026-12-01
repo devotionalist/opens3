@@ -182,8 +182,10 @@ impl ClusterState {
     /// 带部署 bootstrap 意图的心跳（`desired_online` / `desired_replica_of`）。
     ///
     /// - 首次注册：应用 bootstrap（副本等源出现前保持 offline）。
-    /// - 之后：保留运维 online/replica_of；仍 offline 且未配对时继续尝试
-    ///   `desired_replica_of`，满足后再按需上线。
+    /// - 之后：保留运维 online/replica_of；仅当仍 offline、未配对、且部署侧
+    ///   仍声明 `desired_replica_of` 时继续等源并在配对后上线。
+    /// - **禁止**对已注册节点仅凭 `desired_online` 再次上线——否则 Admin 下线后
+    ///   下一次心跳（Helm `startOnline`）会立刻拉回，导致无法删节点。
     pub fn heartbeat_with_bootstrap(
         &self,
         mut info: VolumeServerInfo,
@@ -225,8 +227,8 @@ impl ClusterState {
                 desired_online,
                 desired_replica.as_deref(),
             );
-        } else if !info.online && info.replica_of.is_none() {
-            // Waiting for source (or Web-offline node with Helm bootstrap still set).
+        } else if !info.online && info.replica_of.is_none() && desired_replica.is_some() {
+            // 仅「等副本源」场景继续 bootstrap；运维主动下线的节点保持 offline。
             apply_bootstrap_locked(
                 &mut g,
                 &node_id,
@@ -615,6 +617,7 @@ impl ClusterState {
     }
 
     /// 更新卷 XYZ 复制策略；不拷贝数据，需随后 heal 物化缺失副本。
+    /// 若新策略所需副本数更少，裁掉多余 location（保留主副本），避免拓扑仍画「多节点复制」线。
     pub fn set_replication(&self, volume_id: u32, repl: Replication) -> Result<VolumeMeta> {
         let mut g = self.inner.write();
         let v = g
@@ -627,6 +630,7 @@ impl ClusterState {
             )));
         }
         v.replication = repl;
+        trim_locations_to_replication(v);
         Ok(v.clone())
     }
 
@@ -658,6 +662,7 @@ impl ClusterState {
                 }
             }
             v.replication = repl;
+            trim_locations_to_replication(v);
             updated.push(id);
         }
         Ok(updated)
@@ -1046,6 +1051,14 @@ fn apply_bootstrap_locked(
     if desired_online && (desired_replica.is_none() || info.replica_of.is_some()) {
         info.online = true;
         promote_node_volumes_locked(g, node_id, true);
+    }
+}
+
+/// 按当前 XYZ 裁掉超额 location（保留 locations[0] 起至 total_copies）。
+fn trim_locations_to_replication(v: &mut VolumeMeta) {
+    let keep = v.replication.total_copies() as usize;
+    if v.locations.len() > keep {
+        v.locations.truncate(keep.max(1));
     }
 }
 
@@ -1515,5 +1528,33 @@ mod tests {
         let v1 = cs.servers().into_iter().find(|s| s.node_id == "v1").unwrap();
         assert_eq!(v1.replica_of.as_deref(), Some("v0"));
         assert!(v1.online);
+    }
+
+    #[test]
+    fn admin_offline_not_overridden_by_desired_online_heartbeat() {
+        let cs = ClusterState::new(Replication::DEFAULT);
+        let mk = |id: &str| VolumeServerInfo {
+            node_id: id.into(),
+            location: loc(id),
+            max_volume_count: 1,
+            free_disk_bytes: 1 << 30,
+            last_seen: now_secs(),
+            online: false,
+            replica_of: None,
+            boot_id: format!("boot-{id}"),
+            write_ready: false,
+        };
+        // Helm startOnline：首次心跳上线。
+        cs.heartbeat_with_bootstrap(mk("v0"), vec![], true, None);
+        assert!(cs.servers().iter().find(|s| s.node_id == "v0").unwrap().online);
+        // Admin 下线。
+        cs.set_server_online("v0", false).unwrap();
+        assert!(!cs.servers().iter().find(|s| s.node_id == "v0").unwrap().online);
+        // Volume 仍带 startOnline=true 心跳，不得再次自动上线。
+        cs.heartbeat_with_bootstrap(mk("v0"), vec![], true, None);
+        assert!(
+            !cs.servers().iter().find(|s| s.node_id == "v0").unwrap().online,
+            "ops offline must stick across desired_online heartbeats"
+        );
     }
 }
