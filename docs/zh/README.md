@@ -41,6 +41,6 @@ OpenS3 是用 Rust 实现的分布式对象存储：Clerk（Raft）分配卷、V
 | [开发测试](development.md) | 仓库结构、测试、本地循环 |
 | [贡献与提交规则](contributing.md) | 仅 PR、所有者批准、tag/Release 限制 |
 | [测试覆盖报告](test-coverage.md) | 单测/E2E 清单与最近跑通结果 |
-| [使用企业](adopters.md) | 公开采用方与演示入口（如极风文档） |
+| [使用企业](adopters.md) | 极风文档：在线演示、账号、离线下载 |
 
 协议：[Apache License 2.0](../../LICENSE)
