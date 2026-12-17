@@ -37,6 +37,7 @@ After deploy, open `http://<filer>:8333/admin/ui` for the live view. See [Archit
 | Troubleshooting | [troubleshooting](docs/en/troubleshooting.md) | [中文](docs/zh/troubleshooting.md) |
 | Development | [development](docs/en/development.md) | [中文](docs/zh/development.md) |
 | Contributing | [contributing](docs/en/contributing.md) | [中文](docs/zh/contributing.md) |
+| Adopters | [adopters](docs/en/adopters.md) | [使用企业](docs/zh/adopters.md) |
 
 ## Quick start
 

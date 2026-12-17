@@ -41,5 +41,6 @@ OpenS3 is a distributed object store written in Rust: Clerk (Raft) assigns volum
 | [Development & testing](development.md) | Repo layout, tests, local loop |
 | [Contributing](contributing.md) | PR-only workflow, owner approval, tags/releases |
 | [Test coverage report](test-coverage.md) | Unit/E2E checklist and recent green runs |
+| [Adopters](adopters.md) | Public adopters and demo portals (e.g. open-message) |
 
 License: [Apache License 2.0](../../LICENSE)
