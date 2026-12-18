@@ -892,6 +892,10 @@ impl ClusterState {
     }
 
     /// 用快照覆盖本地拓扑（follower apply / 启动恢复）。
+    ///
+    /// `next_file_key` / `next_volume_id` 只升不降：并发 `/dir/assign` 会先推进内存计数再
+    /// Raft propose 全量 snapshot，旧 snapshot 后 apply 时若直接覆盖会回拨计数，导致
+    /// file_key 复用 → volume `cookie mismatch`。
     pub fn import_snapshot(&self, snap: ClusterSnapshot) {
         let mut g = self.inner.write();
         g.servers.clear();
@@ -909,8 +913,8 @@ impl ClusterState {
             }
             g.volumes.insert(v.id, v);
         }
-        g.next_volume_id = snap.next_volume_id;
-        g.next_file_key = snap.next_file_key;
+        g.next_volume_id = g.next_volume_id.max(snap.next_volume_id);
+        g.next_file_key = g.next_file_key.max(snap.next_file_key);
         g.assign_policy = snap.assign_policy;
         g.assign_rr_cursor = snap.assign_rr_cursor;
         g.heal_max_bps = snap.heal_max_bps;
@@ -1556,5 +1560,47 @@ mod tests {
             !cs.servers().iter().find(|s| s.node_id == "v0").unwrap().online,
             "ops offline must stick across desired_online heartbeats"
         );
+    }
+
+    #[test]
+    fn import_snapshot_never_rewinds_file_key() {
+        let cs = ClusterState::new(Replication::DEFAULT);
+        let info = VolumeServerInfo {
+            node_id: "v0".into(),
+            location: loc("v0"),
+            max_volume_count: 4,
+            free_disk_bytes: 1 << 30,
+            last_seen: now_secs(),
+            online: false,
+            replica_of: None,
+            boot_id: "boot-v0".into(),
+            write_ready: false,
+        };
+        cs.heartbeat_with_bootstrap(info, vec![], true, None);
+
+        // Advance counters via assign, then capture a mid-point snapshot.
+        let a1 = cs.assign("", None, 1, 0).unwrap();
+        let stale = cs.export_snapshot();
+        let a2 = cs.assign("", None, 1, 0).unwrap();
+        let a3 = cs.assign("", None, 1, 0).unwrap();
+        assert_ne!(a1.fid.file_key, a2.fid.file_key);
+        assert_ne!(a2.fid.file_key, a3.fid.file_key);
+
+        // Stale Raft snapshot apply must not rewind next_file_key.
+        cs.import_snapshot(stale);
+        let a4 = cs.assign("", None, 1, 0).unwrap();
+        assert!(
+            a4.fid.file_key > a3.fid.file_key,
+            "stale snapshot rewinded file_key: a3={} a4={}",
+            a3.fid.file_key,
+            a4.fid.file_key
+        );
+
+        // Fresh empty state still adopts snapshot counters (max with 1).
+        let cs2 = ClusterState::new(Replication::DEFAULT);
+        let advanced = cs.export_snapshot();
+        cs2.import_snapshot(advanced.clone());
+        assert_eq!(cs2.export_snapshot().next_file_key, advanced.next_file_key);
+        assert_eq!(cs2.export_snapshot().next_volume_id, advanced.next_volume_id);
     }
 }
