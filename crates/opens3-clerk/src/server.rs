@@ -627,14 +627,27 @@ async fn assign(
         None => None,
     };
     let t0 = Instant::now();
+    let count = q.count.unwrap_or(1);
+    // file_key 批量 Raft 预留：池内 assign 纯内存，耗尽时才 propose 小载荷抬高水位。
+    if let Err(e) = ensure_file_key_reserve(&st.clerk, count).await {
+        st.clerk
+            .metrics
+            .assign_total
+            .with_label_values(&["error"])
+            .inc();
+        return (
+            StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            e.to_string(),
+        )
+            .into_response();
+    }
     match st.clerk.cluster.assign(
         q.collection.as_deref().unwrap_or(""),
         repl,
-        q.count.unwrap_or(1),
+        count,
         q.ttl.unwrap_or(0),
     ) {
         Ok(a) => {
-            let _ = propose_cluster_snapshot(&st.clerk).await;
             st.clerk.metrics.assign_total.with_label_values(&["ok"]).inc();
             st.clerk
                 .metrics
@@ -661,6 +674,32 @@ async fn assign(
                 .into_response()
         }
     }
+}
+
+/// 若本地 file_key 池不足，Raft propose `file_key_reserve`（非全量 snapshot）。
+async fn ensure_file_key_reserve(
+    master: &ClerkServer,
+    count: u32,
+) -> opens3_common::error::Result<()> {
+    // 并发 assign 可能同时看到池耗尽；循环直到本请求能从池中取 key。
+    for _ in 0..8 {
+        let Some(hi) = master.cluster.file_key_reserve_target(count) else {
+            return Ok(());
+        };
+        master
+            .raft
+            .propose(RaftRequest::ClusterMutation {
+                payload: serde_json::json!({"op":"file_key_reserve","reserved": hi}),
+            })
+            .await
+            .map_err(|e| opens3_common::error::Error::Internal(format!("file_key reserve: {e}")))?;
+    }
+    if master.cluster.file_key_reserve_target(count).is_some() {
+        return Err(opens3_common::error::Error::Internal(
+            "file_key reserve still exhausted after Raft proposes".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// 将 AssignResult 编成客户端 JSON；有 jwt_secret 时附带写 token。

@@ -101,7 +101,7 @@ impl RaftLite {
         let config = Arc::new(config.validate()?);
 
         let log_store = LogStore::<TypeConfig>::open(raft_dir)?;
-        let state_machine = Arc::new(StateMachineStore::open(raft_dir, cluster)?);
+        let state_machine = Arc::new(StateMachineStore::open(raft_dir, cluster.clone())?);
         let network = Network {};
 
         let raft = Raft::new(
@@ -115,6 +115,9 @@ impl RaftLite {
 
         let members = build_members(&listen_url, &peers)?;
         maybe_bootstrap(&raft, node_id, &peers, members).await?;
+
+        // 冷启动后丢弃未进 Raft 的本地 file_key 池，避免重启复用已发出的 key。
+        cluster.seal_file_key_pool_for_recovery();
 
         Ok(Self {
             raft,

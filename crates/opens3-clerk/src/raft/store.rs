@@ -351,15 +351,22 @@ impl StateMachineStore {
         Ok(())
     }
 
-    /// 将 ClusterMutation 载荷导入内存 ClusterState（仅 `op=snapshot`）。
+    /// 将 ClusterMutation 载荷导入内存 ClusterState。
     fn apply_payload(&self, payload: &serde_json::Value) {
-        if payload.get("op").and_then(|v| v.as_str()) != Some("snapshot") {
-            return;
-        }
-        if let Some(s) = payload.get("snapshot") {
-            if let Ok(snap) = serde_json::from_value::<ClusterSnapshot>(s.clone()) {
-                self.cluster.import_snapshot(snap);
+        match payload.get("op").and_then(|v| v.as_str()) {
+            Some("snapshot") => {
+                if let Some(s) = payload.get("snapshot") {
+                    if let Ok(snap) = serde_json::from_value::<ClusterSnapshot>(s.clone()) {
+                        self.cluster.import_snapshot(snap);
+                    }
+                }
             }
+            Some("file_key_reserve") => {
+                if let Some(hi) = payload.get("reserved").and_then(|v| v.as_u64()) {
+                    self.cluster.apply_file_key_reserve(hi);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -441,7 +448,12 @@ impl RaftStateMachine<TypeConfig> for Arc<StateMachineStore> {
                 EntryPayload::Normal(ref req) => match req {
                     RaftRequest::ClusterMutation { payload } => {
                         self.apply_payload(payload);
-                        sm.cluster_json = Some(payload.clone());
+                        // 始终落盘全量拓扑，避免最后一条是 file_key_reserve 时重启丢 servers/volumes。
+                        let full = serde_json::json!({
+                            "op": "snapshot",
+                            "snapshot": self.cluster.export_snapshot(),
+                        });
+                        sm.cluster_json = Some(full);
                         res.push(RaftResponse { ok: true });
                     }
                 },

@@ -131,12 +131,17 @@ pub struct HeartbeatOutcome {
     pub write_ready: bool, // 心跳后该节点是否可写
 }
 
+/// 一次 Raft 预留的 file_key 数量（exclusive 高水位步进）。
+pub const FILE_KEY_RESERVE_BATCH: u64 = 4096;
+
 /// ClusterState 内部可变状态（RwLock 保护）。
 struct Inner {
     servers: HashMap<String, VolumeServerInfo>, // node_id → 节点
     volumes: HashMap<u32, VolumeMeta>,          // volume_id → 元数据
     next_volume_id: u32,                        // 下一可用卷 id
-    next_file_key: u64,                         // 下一 file_key
+    next_file_key: u64,                         // 下一 file_key（本地池游标）
+    /// Raft 已提交的 file_key 排他高水位；可分配区间为 `[next_file_key, file_key_reserved)`。
+    file_key_reserved: u64,
     volume_seq_by_server: HashMap<String, Vec<u32>>, // 节点上卷创建顺序
     assign_policy: AssignPolicy,
     /// [`AssignPolicy::RoundRobin`] 游标。
@@ -161,6 +166,7 @@ impl ClusterState {
                 volumes: HashMap::new(),
                 next_volume_id: 1,
                 next_file_key: 1,
+                file_key_reserved: 1, // 与 next 相同 → 池空，首次 assign 须 Raft 预留
                 assign_policy: AssignPolicy::default(),
                 assign_rr_cursor: 0,
                 heal_max_bps: 0,
@@ -447,8 +453,14 @@ impl ClusterState {
             .cloned()
             .ok_or_else(|| Error::NoWritableVolume)?;
 
+        let n = count.max(1) as u64;
+        if g.next_file_key + n > g.file_key_reserved {
+            return Err(Error::Internal(
+                "file_key reserve exhausted; clerk must Raft-reserve a batch first".into(),
+            ));
+        }
         let file_key = g.next_file_key;
-        g.next_file_key += count.max(1) as u64;
+        g.next_file_key += n;
         let cookie = util::random_cookie();
         let fid = FileId::new(volume_id, file_key, cookie);
 
@@ -460,6 +472,47 @@ impl ClusterState {
             // 仅 write-ready 副本 — 同步扇出跳过仍在追赶的节点。
             locations: write_locs,
         })
+    }
+
+    /// 若本地 file_key 池不足 `count` 个，返回应 Raft 提交的新 `file_key_reserved`（exclusive）。
+    pub fn file_key_reserve_target(&self, count: u32) -> Option<u64> {
+        let g = self.inner.read();
+        let need = g.next_file_key + count.max(1) as u64;
+        if need <= g.file_key_reserved {
+            return None;
+        }
+        let batch = FILE_KEY_RESERVE_BATCH;
+        let base = g.file_key_reserved.max(g.next_file_key);
+        let mut hi = base + batch;
+        while hi < need {
+            hi += batch;
+        }
+        Some(hi)
+    }
+
+    /// 应用 Raft `file_key_reserve`：只抬高水位，不改本地池游标。
+    pub fn apply_file_key_reserve(&self, reserved: u64) {
+        let mut g = self.inner.write();
+        if reserved > g.file_key_reserved {
+            g.file_key_reserved = reserved;
+        }
+    }
+
+    /// 冷启动 / WAL 重放结束后调用：丢弃未持久化的本地池，避免重启复用已发出的 key。
+    /// 最多浪费一个 batch 内未用完的 key。
+    pub fn seal_file_key_pool_for_recovery(&self) {
+        let mut g = self.inner.write();
+        if g.next_file_key < g.file_key_reserved {
+            g.next_file_key = g.file_key_reserved;
+        }
+    }
+
+    pub fn file_key_reserved(&self) -> u64 {
+        self.inner.read().file_key_reserved
+    }
+
+    pub fn next_file_key(&self) -> u64 {
+        self.inner.read().next_file_key
     }
 
     /// 按 volume_id 查找元数据。
@@ -885,6 +938,7 @@ impl ClusterState {
             volumes: g.volumes.values().cloned().collect(),
             next_volume_id: g.next_volume_id,
             next_file_key: g.next_file_key,
+            file_key_reserved: g.file_key_reserved,
             assign_policy: g.assign_policy,
             assign_rr_cursor: g.assign_rr_cursor,
             heal_max_bps: g.heal_max_bps,
@@ -893,9 +947,8 @@ impl ClusterState {
 
     /// 用快照覆盖本地拓扑（follower apply / 启动恢复）。
     ///
-    /// `next_file_key` / `next_volume_id` 只升不降：并发 `/dir/assign` 会先推进内存计数再
-    /// Raft propose 全量 snapshot，旧 snapshot 后 apply 时若直接覆盖会回拨计数，导致
-    /// file_key 复用 → volume `cookie mismatch`。
+    /// `next_file_key` / `file_key_reserved` / `next_volume_id` 只升不降，避免旧 snapshot
+    /// 回拨导致 file_key 复用。
     pub fn import_snapshot(&self, snap: ClusterSnapshot) {
         let mut g = self.inner.write();
         g.servers.clear();
@@ -915,6 +968,9 @@ impl ClusterState {
         }
         g.next_volume_id = g.next_volume_id.max(snap.next_volume_id);
         g.next_file_key = g.next_file_key.max(snap.next_file_key);
+        // 旧快照无 reserved 字段时，至少抬到 next（池空，需重新预留）。
+        let snap_reserved = snap.file_key_reserved.max(snap.next_file_key);
+        g.file_key_reserved = g.file_key_reserved.max(snap_reserved);
         g.assign_policy = snap.assign_policy;
         g.assign_rr_cursor = snap.assign_rr_cursor;
         g.heal_max_bps = snap.heal_max_bps;
@@ -1088,7 +1144,10 @@ pub struct ClusterSnapshot {
     pub servers: Vec<VolumeServerInfo>, // 数据节点
     pub volumes: Vec<VolumeMeta>,       // 卷元数据
     pub next_volume_id: u32,            // 下一卷 id
-    pub next_file_key: u64,             // 下一 file_key
+    pub next_file_key: u64,             // 下一 file_key（本地池游标）
+    /// Raft 已提交的 file_key 排他高水位；缺省 0 表示旧快照（导入时按 next 抬升）。
+    #[serde(default)]
+    pub file_key_reserved: u64,
     #[serde(default)]
     pub assign_policy: AssignPolicy,
     #[serde(default)]
@@ -1251,6 +1310,10 @@ mod tests {
         }
     }
 
+    fn reserve_keys(cs: &ClusterState) {
+        cs.apply_file_key_reserve(1_000_000);
+    }
+
     #[test]
     fn assign_spreads_across_writable_volumes() {
         let cs = ClusterState::new(Replication::DEFAULT);
@@ -1264,6 +1327,7 @@ mod tests {
                 g.volumes.insert(id, meta);
             }
         }
+        reserve_keys(&cs);
         let mut seen = HashSet::new();
         for _ in 0..80 {
             let a = cs.assign("", None, 1, 0).unwrap();
@@ -1289,6 +1353,7 @@ mod tests {
             }
         }
         cs.set_assign_policy(AssignPolicy::RoundRobin);
+        reserve_keys(&cs);
         let got: Vec<_> = (0..6)
             .map(|_| cs.assign("", None, 1, 0).unwrap().fid.volume_id)
             .collect();
@@ -1420,6 +1485,7 @@ mod tests {
         );
         let v = cs.lookup(7).unwrap();
         assert_eq!(v.locations[0].url, "http://10.0.0.99:8080");
+        reserve_keys(&cs);
         let a = cs.assign("", None, 1, 0).unwrap();
         assert_eq!(a.url, "http://10.0.0.99:8080");
     }
@@ -1445,6 +1511,7 @@ mod tests {
         assert!(out.needs_reconcile);
         assert!(!out.write_ready);
         // Surviving replica still writable — assign must not stall the cluster.
+        reserve_keys(&cs);
         let a = cs.assign("", Some(Replication::from_str("001").unwrap()), 1, 0).unwrap();
         assert_eq!(a.locations.len(), 1);
         assert_eq!(a.locations[0].node_id, "v1");
@@ -1477,6 +1544,7 @@ mod tests {
         // Volumes follow the node: online node promotes its Offline volumes.
         cs.set_server_online("v0", true).unwrap();
         assert_eq!(cs.list_volumes("")[0].state, VolumeState::Writable);
+        reserve_keys(&cs);
         assert!(cs.assign("", None, 1, 0).is_ok());
     }
 
@@ -1497,6 +1565,7 @@ mod tests {
         cs.heartbeat_with_bootstrap(info, vec![], true, None);
         assert!(cs.servers()[0].online);
         assert_eq!(cs.list_volumes("")[0].state, VolumeState::Writable);
+        reserve_keys(&cs);
         assert!(cs.assign("", None, 1, 0).is_ok());
     }
 
@@ -1577,6 +1646,7 @@ mod tests {
             write_ready: false,
         };
         cs.heartbeat_with_bootstrap(info, vec![], true, None);
+        reserve_keys(&cs);
 
         // Advance counters via assign, then capture a mid-point snapshot.
         let a1 = cs.assign("", None, 1, 0).unwrap();
@@ -1602,5 +1672,44 @@ mod tests {
         cs2.import_snapshot(advanced.clone());
         assert_eq!(cs2.export_snapshot().next_file_key, advanced.next_file_key);
         assert_eq!(cs2.export_snapshot().next_volume_id, advanced.next_volume_id);
+        assert_eq!(
+            cs2.export_snapshot().file_key_reserved,
+            advanced.file_key_reserved
+        );
+    }
+
+    #[test]
+    fn file_key_reserve_batch_avoids_per_assign_raft() {
+        let cs = ClusterState::new(Replication::DEFAULT);
+        let info = VolumeServerInfo {
+            node_id: "v0".into(),
+            location: loc("v0"),
+            max_volume_count: 4,
+            free_disk_bytes: 1 << 30,
+            last_seen: now_secs(),
+            online: false,
+            replica_of: None,
+            boot_id: "boot-v0".into(),
+            write_ready: false,
+        };
+        cs.heartbeat_with_bootstrap(info, vec![], true, None);
+
+        assert!(cs.file_key_reserve_target(1).is_some());
+        let hi = cs.file_key_reserve_target(1).unwrap();
+        assert_eq!(hi, 1 + FILE_KEY_RESERVE_BATCH);
+        cs.apply_file_key_reserve(hi);
+        assert!(cs.file_key_reserve_target(1).is_none());
+
+        let first = cs.assign("", None, 1, 0).unwrap().fid.file_key;
+        for i in 1..100 {
+            let k = cs.assign("", None, 1, 0).unwrap().fid.file_key;
+            assert_eq!(k, first + i);
+        }
+        assert!(cs.file_key_reserve_target(1).is_none());
+
+        // Recovery seal discards remainder of the local pool.
+        cs.seal_file_key_pool_for_recovery();
+        assert_eq!(cs.next_file_key(), cs.file_key_reserved());
+        assert!(cs.file_key_reserve_target(1).is_some());
     }
 }

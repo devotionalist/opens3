@@ -38,6 +38,7 @@ fn heal_plans_missing_replica() {
     // Online nodes → grown volumes start writable (no per-volume online).
     assert_eq!(grown[0].state, opens3_common::types::VolumeState::Writable);
 
+    cluster.apply_file_key_reserve(1_000_000);
     let a = cluster.assign("", Some(repl), 1, 0).unwrap();
     assert_eq!(a.fid.volume_id, vid);
     assert_eq!(a.locations.len(), 2);
